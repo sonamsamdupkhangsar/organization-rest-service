@@ -33,6 +33,7 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.ReactiveJwtDecoder;
@@ -158,6 +159,8 @@ public class OrganizationRestServiceTest {
     }
 
     private void removeUserFromOrganization(UUID organizationId, UUID userId, Jwt jwt) {
+        when(memberClientRoleCleanup.isOrganizationAdmin(organizationId, userId))
+                .thenReturn(Mono.just(false));
         when(memberClientRoleCleanup.removeMemberClientRoles(organizationId, userId))
                 .thenReturn(Mono.empty());
         LOG.info("remove user from organization");
@@ -518,6 +521,7 @@ public class OrganizationRestServiceTest {
         Organization organization = new Organization(null, "My good dog food compay", userId);
         organizationRepository.save(organization).subscribe();
         assertThat(organization.getId()).isNotNull();
+        when(memberClientRoleCleanup.isOrganizationAdmin(organization.getId(), userId)).thenReturn(Mono.just(false));
 
         OrganizationUser organizationUser = new OrganizationUser(null, organization.getId(), userId, null);
         organizationUserRepository.save(organizationUser).subscribe();
@@ -525,10 +529,12 @@ public class OrganizationRestServiceTest {
         webTestClient.mutateWith(mockJwt().jwt(jwt)).delete()
                 .uri("/organizations/" + organization.getId() + "/users/" + userId + "/data")
                 .headers(addJwt(jwt))
-                .exchange().expectStatus().isOk().expectBody(Map.class).isEqualTo(Map.of("message", "Organization and its user associated deleted"));
+                .exchange().expectStatus().isEqualTo(HttpStatus.CONFLICT);
 
-        StepVerifier.create(organizationRepository.findById(organization.getId())).verifyComplete();
-        StepVerifier.create(organizationUserRepository.findByOrganizationId(organization.getId())).verifyComplete();
+        StepVerifier.create(organizationRepository.findById(organization.getId()))
+                .assertNext(found -> assertThat(found.getId()).isEqualTo(organization.getId())).verifyComplete();
+        StepVerifier.create(organizationUserRepository.countByOrganizationId(organization.getId()))
+                .assertNext(count -> assertThat(count).isEqualTo(1)).verifyComplete();
     }
 
     //this is to test the organization is not deleted but just the organization-user association only.
@@ -541,6 +547,7 @@ public class OrganizationRestServiceTest {
         Organization organization = new Organization(null, "My good dog food compay", userId);
         organizationRepository.save(organization).subscribe();
         assertThat(organization.getId()).isNotNull();
+        when(memberClientRoleCleanup.isOrganizationAdmin(organization.getId(), userId)).thenReturn(Mono.just(false));
 
         OrganizationUser organizationUser = new OrganizationUser(null, organization.getId(), userId, null);
         organizationUserRepository.save(organizationUser).subscribe();
@@ -619,6 +626,8 @@ public class OrganizationRestServiceTest {
 
     private void deleteMyOrganizationCall(Jwt jwt, UUID userId, UUID orgId) {
         LOG.info("add user to organization");
+
+        when(memberClientRoleCleanup.isOrganizationAdmin(orgId, userId)).thenReturn(Mono.just(false));
 
         organizationUserRepository.countByOrganizationId(orgId).subscribe(aLong -> {
             LOG.info("found {} organizationUsers by orgId: {}", aLong, orgId);
