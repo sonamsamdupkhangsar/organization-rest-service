@@ -9,6 +9,7 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 
 import java.net.URI;
@@ -313,6 +314,17 @@ public class OrganizationHandler implements Handler {
                 })
                 .onErrorResume(throwable -> {
                     LOG.error("remove user from organization failed: {}", throwable.getMessage());
+                    if (throwable instanceof ResponseStatusException exception) {
+                        String reason = exception.getReason() == null
+                                ? "Unable to remove user from organization" : exception.getReason();
+                        String code = reason.startsWith("An OrgAdmin")
+                                ? "ORG_ADMIN_CANNOT_BE_REMOVED"
+                                : reason.startsWith("Cannot remove the last user")
+                                ? "LAST_ORGANIZATION_MEMBER"
+                                : "ORGANIZATION_MEMBER_REMOVAL_REJECTED";
+                        return ServerResponse.status(exception.getStatusCode()).contentType(MediaType.APPLICATION_JSON)
+                                .bodyValue(Map.of("code", code, "error", reason));
+                    }
                     return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)
                             .bodyValue(Map.of("error", throwable.getMessage()));
                 });
@@ -452,6 +464,14 @@ public class OrganizationHandler implements Handler {
                 .doOnNext(s -> LOG.info("got response: {}",s))
                 .flatMap(s -> ServerResponse.ok().contentType(MediaType.APPLICATION_JSON)
                         .bodyValue(Map.of("message", s)))
+                .onErrorResume(ResponseStatusException.class, exception -> {
+                    LOG.warn("Unable to remove user {} from organization {}: {}", serverRequest.pathVariable("userId"),
+                            organizationId, exception.getReason());
+                    return ServerResponse.status(exception.getStatusCode())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .bodyValue(Map.of("error", exception.getReason() == null
+                                    ? "Unable to remove user from organization" : exception.getReason()));
+                })
                 .onErrorResume(throwable -> {
                     LOG.error("user does not exist in organization: {}", throwable.getMessage());
                     return ServerResponse.badRequest().contentType(MediaType.APPLICATION_JSON)

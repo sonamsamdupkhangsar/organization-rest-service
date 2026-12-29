@@ -1,10 +1,12 @@
 package me.sonam.organization.handler.service;
 
-import java.util.UUID;
 import java.time.Duration;
+import java.util.UUID;
+import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.context.ReactiveSecurityContextHolder;
@@ -28,16 +30,7 @@ public class MemberClientRoleCleanup {
     }
 
     public Mono<Void> removeMemberClientRoles(UUID organizationId, UUID userId) {
-        return ReactiveSecurityContextHolder.getContext()
-                .mapNotNull(context -> context.getAuthentication())
-                .flatMap(authentication -> {
-                    if (!(authentication.getPrincipal() instanceof Jwt jwt)) {
-                        return Mono.error(new ResponseStatusException(HttpStatus.UNAUTHORIZED));
-                    }
-
-                    return Mono.just(jwt.getTokenValue());
-                })
-                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.UNAUTHORIZED)))
+        return bearerToken()
                 .flatMap(token -> webClient.delete()
                         .uri(roleServiceUrl + "/roles/organizations/{organizationId}/users/{userId}/client-role-assignments",
                                 organizationId, userId)
@@ -56,7 +49,54 @@ public class MemberClientRoleCleanup {
                 .doOnError(exception -> LOG.error(
                         "Client-role cleanup failed for user {} in organization {}; membership removal stopped",
                         userId, organizationId, exception))
-                .onErrorMap(exception -> new ResponseStatusException(HttpStatus.BAD_GATEWAY,
-                        "Unable to remove member client roles; organization membership was not removed", exception));
+                .onErrorMap(exception -> exception instanceof ResponseStatusException statusException
+                        && statusException.getStatusCode().value() == HttpStatus.BAD_GATEWAY.value()
+                        ? exception
+                        : new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                                "Unable to remove member client roles; organization membership was not removed", exception));
+    }
+
+    /** Checks whether the target user holds the tenant OrgAdmin role in this organization. */
+    public Mono<Boolean> isOrganizationAdmin(UUID organizationId, UUID userId) {
+        return bearerToken()
+                .flatMap(token -> webClient.get()
+                        .uri(roleServiceUrl + "/roles/admin-roles/users/{userId}/organizations/{organizationId}/org-admin",
+                                userId, organizationId)
+                        .accept(MediaType.APPLICATION_JSON)
+                        .headers(headers -> headers.setBearerAuth(token))
+                        .retrieve()
+                        .bodyToMono(new ParameterizedTypeReference<Map<String, Object>>() {}))
+                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                        "Unable to verify organization administrator status")))
+                .flatMap(response -> {
+                    Object message = response.get("message");
+                    if (message instanceof Boolean isAdmin) {
+                        return Mono.just(isAdmin);
+                    }
+                    return Mono.error(new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                            "Unable to verify organization administrator status"));
+                })
+                .timeout(Duration.ofSeconds(15))
+                .doOnError(exception -> LOG.error(
+                        "Unable to verify whether user {} is an OrgAdmin in organization {}",
+                        userId, organizationId, exception))
+                .onErrorMap(exception -> exception instanceof ResponseStatusException statusException
+                        && statusException.getStatusCode().value() == HttpStatus.BAD_GATEWAY.value()
+                        ? exception
+                        : new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                                "Unable to verify organization administrator status", exception));
+    }
+
+    private Mono<String> bearerToken() {
+        return ReactiveSecurityContextHolder.getContext()
+                .mapNotNull(context -> context.getAuthentication())
+                .flatMap(authentication -> {
+                    if (!(authentication.getPrincipal() instanceof Jwt jwt)) {
+                        return Mono.error(new ResponseStatusException(HttpStatus.UNAUTHORIZED));
+                    }
+
+                    return Mono.just(jwt.getTokenValue());
+                })
+                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.UNAUTHORIZED)));
     }
 }

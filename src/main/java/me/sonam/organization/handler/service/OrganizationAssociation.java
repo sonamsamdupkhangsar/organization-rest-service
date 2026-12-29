@@ -24,11 +24,13 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
+import org.springframework.http.HttpStatus;
 import org.springframework.security.core.Authentication;
 import org.springframework.stereotype.Service;
 import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.util.StringUtils;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -297,11 +299,32 @@ public class OrganizationAssociation implements OrganizationBehavior {
     public Mono<String> removeUserFromOrganization(UUID userId, UUID organizationId) {
         LOG.info("delete user {} and organization {} association", userId, organizationId);
 
-        // Preserve membership if client-role cleanup fails. Other organizations' assignments are untouched.
-        return memberClientRoleCleanup.removeMemberClientRoles(organizationId, userId)
-                .then(Mono.defer(() -> userDefaultOrganizationRepository.deleteByUserIdAndOrganizationId(userId, organizationId)))
-                .then(Mono.defer(() -> organizationUserRepository.deleteByOrganizationIdAndUserId(organizationId, userId)))
-                .thenReturn("deleted by organizationId and userId");
+        // Preserve OrgAdmin access and at least one organization member. Check both protections
+        // before role cleanup so a rejected removal has no side effects.
+        return memberClientRoleCleanup.isOrganizationAdmin(organizationId, userId)
+                .flatMap(isOrgAdmin -> {
+                    if (isOrgAdmin) {
+                        LOG.warn("Rejected removal of OrgAdmin {} from organization {}", userId, organizationId);
+                        return Mono.error(new ResponseStatusException(HttpStatus.CONFLICT,
+                                "An OrgAdmin cannot be removed from an organization"));
+                    }
+                    return organizationUserRepository.countByOrganizationIdAndUserIdNot(organizationId, userId);
+                })
+                .flatMap(otherMemberCount -> {
+                    if (otherMemberCount == 0) {
+                        LOG.warn("Rejected removal of the last member {} from organization {}", userId, organizationId);
+                        return Mono.error(new ResponseStatusException(HttpStatus.CONFLICT,
+                                "Cannot remove the last user from an organization"));
+                    }
+
+                    // Preserve membership if client-role cleanup fails. Other organizations' assignments are untouched.
+                    return memberClientRoleCleanup.removeMemberClientRoles(organizationId, userId)
+                            .then(Mono.defer(() -> userDefaultOrganizationRepository
+                                    .deleteByUserIdAndOrganizationId(userId, organizationId)))
+                            .then(Mono.defer(() -> organizationUserRepository
+                                    .deleteByOrganizationIdAndUserId(organizationId, userId)))
+                            .thenReturn("deleted by organizationId and userId");
+                });
     }
 
     @Override
@@ -406,21 +429,26 @@ public class OrganizationAssociation implements OrganizationBehavior {
 
     @Override
     public Mono<String> deleteOrganizationForUser(UUID organizationId, UUID userId) {
-        LOG.info("delete organization data for explicit userId: {}", userId);
-        return userDefaultOrganizationRepository.deleteByUserIdAndOrganizationId(userId, organizationId)
-                .then(organizationUserRepository.deleteByOrganizationIdAndUserId(organizationId, userId))
-                .flatMap(integer -> organizationUserRepository.countByOrganizationId(organizationId))
-                .flatMap(aLong -> {
-                    if (aLong > 0) {
-                        LOG.info("there are other users associated to this organization, don't delete the Organization.");
-                        return Mono.just("organization user association deleted only");
-                    } else {
-                        LOG.info("there are no other user associated to this organization, DELETE the Organization too.");
-                        return subdomainOrganizationRepository.deleteByOrganizationId(organizationId)
-                                .then(userDefaultOrganizationRepository.deleteByOrganizationId(organizationId))
-                                .then(organizationRepository.deleteById(organizationId))
-                                .thenReturn("Organization and its user associated deleted");
+        LOG.info("delete organization membership for user {} in organization {}", userId, organizationId);
+        return memberClientRoleCleanup.isOrganizationAdmin(organizationId, userId)
+                .flatMap(isOrgAdmin -> {
+                    if (isOrgAdmin) {
+                        LOG.warn("Rejected self-removal of OrgAdmin {} from organization {}", userId, organizationId);
+                        return Mono.error(new ResponseStatusException(HttpStatus.CONFLICT,
+                                "An OrgAdmin cannot remove themselves from an organization"));
                     }
+                    return organizationUserRepository.countByOrganizationIdAndUserIdNot(organizationId, userId);
+                })
+                .flatMap(otherMemberCount -> {
+                    if (otherMemberCount == 0) {
+                        LOG.warn("Rejected self-removal of the last member {} from organization {}", userId, organizationId);
+                        return Mono.error(new ResponseStatusException(HttpStatus.CONFLICT,
+                                "Cannot remove yourself as the last user from an organization"));
+                    }
+
+                    return userDefaultOrganizationRepository.deleteByUserIdAndOrganizationId(userId, organizationId)
+                            .then(organizationUserRepository.deleteByOrganizationIdAndUserId(organizationId, userId))
+                            .thenReturn("organization user association deleted only");
                 });
     }
 
